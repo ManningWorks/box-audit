@@ -637,7 +637,20 @@ fi
 # 5. Verify gate — no pass, no "done". A timer failing silently every morning
 #    hands the user false peace of mind, the opposite of what an audit is for.
 say "verify gate:"
-systemctl start box-audit.service
+# The verify gate is a deliberate operator action, not an automated retry
+# loop — but back-to-back installs (a suite that installs five times in a
+# row, or an operator re-running the installer seconds after a failed
+# start) can trip systemd's start-limit (default 5 starts per 10s →
+# start-limit-hit). That is a rate-limit artifact, not a broken audit,
+# and repeated verify gates are exactly the scenario it bites. Absorb it
+# with the remedy systemd's own error message names (reset-failed +
+# start), one retry only: a genuinely failing audit fails the retry too,
+# and the Result check below still dies.
+if ! systemctl start box-audit.service; then
+    say "  start rate-limited (start-limit-hit?) — reset-failed + one retry:"
+    systemctl reset-failed box-audit.service 2>/dev/null || true
+    systemctl start box-audit.service 2>/dev/null || true
+fi
 RESULT="$(systemctl show box-audit.service -p Result --value)"
 STATUS="$(systemctl show box-audit.service -p ExecMainStatus --value)"
 [[ "$RESULT" == "success" && "$STATUS" == "0" ]] \
