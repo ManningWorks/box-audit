@@ -113,11 +113,41 @@ pty_install() {
 plain_install() {
     docker exec "$CID" /bin/bash -c "cd /work && bash install.sh $* </dev/null"
 }
+# *_captured <outfile> <install-args...>: the install above, but on a
+# non-zero exit dump the captured output before exiting. A bare
+# `pty_install ... > file` under set -e exits SILENTLY when the install
+# fails — the output sits in <outfile> and the failing line is a command,
+# not a conditional, so no FAIL branch is ever reached. A silent CI death
+# that hides the installer's own error message (this exact hole cost a CI
+# cycle on the 4c --no-init upgrade, security audit t_0af7815f follow-up).
+# The verify-gate audit's stderr goes to the systemd journal (unit has
+# StandardError=journal), so the failure path dumps the unit's journal
+# tail too — that is where a failed audit's own error message lives.
+_install_failure_dump() {
+    local out="$1"; shift
+    echo "test/install-learn.sh: FAIL — install exited non-zero; captured output:" >&2
+    tail -40 "$out" >&2
+    echo "test/install-learn.sh: box-audit service state + journal tail:" >&2
+    docker exec "$CID" /bin/bash -c 'systemctl show box-audit.service -p Result -p ExecMainStatus --value 2>&1; journalctl -u box-audit.service --no-pager 2>&1 | tail -25' >&2 || true
+    exit 1
+}
+pty_install_captured() {
+    local out="$1"; shift
+    if ! pty_install "$@" > "$out" 2>&1; then
+        _install_failure_dump "$out" "$@"
+    fi
+}
+plain_install_captured() {
+    local out="$1"; shift
+    if ! plain_install "$@" > "$out" 2>&1; then
+        _install_failure_dump "$out" "$@"
+    fi
+}
 
 # --- 1. fresh interactive install LEARNS ------------------------------------
 FRESH_OUT="$(mktemp)"
 LIB_CLEANUP_PATHS+=("$FRESH_OUT")
-pty_install "" > "$FRESH_OUT" 2>&1
+pty_install_captured "$FRESH_OUT" ""
 if ! grep -q "learned baseline (from live box state)" "$FRESH_OUT"; then
     echo "test/install-learn.sh: FAIL — fresh pty install did not learn" >&2
     tail -30 "$FRESH_OUT" >&2
@@ -260,7 +290,7 @@ echo "test/install-learn.sh: unseeded port 18888 fired new_port with the --accep
 privileged_exec /bin/bash -c 'rm -rf /var/lib/box-audit /usr/local/bin/box-audit /usr/local/share/box-audit'
 NOINIT_OUT="$(mktemp)"
 LIB_CLEANUP_PATHS+=("$NOINIT_OUT")
-pty_install --no-init > "$NOINIT_OUT" 2>&1
+pty_install_captured "$NOINIT_OUT" --no-init
 if grep -q "learned baseline (from live box state)" "$NOINIT_OUT"; then
     echo "test/install-learn.sh: FAIL — --no-init install still ran the learn step" >&2
     tail -30 "$NOINIT_OUT" >&2
@@ -314,7 +344,7 @@ echo "test/install-learn.sh: --no-init left no learn-event finding (negative tee
 privileged_exec /bin/bash -c 'rm -f /var/lib/box-audit/ports-allowlist.txt /var/lib/box-audit/timers-baseline.txt /var/lib/box-audit/outbound-threshold.conf /var/lib/box-audit/cron-d-allowlist.txt /var/lib/box-audit/suid-threshold.conf'
 UPG_LEARN_OUT="$(mktemp)"
 LIB_CLEANUP_PATHS+=("$UPG_LEARN_OUT")
-pty_install "" > "$UPG_LEARN_OUT" 2>&1
+pty_install_captured "$UPG_LEARN_OUT" ""
 if ! grep -q "learned baseline (from live box state)" "$UPG_LEARN_OUT"; then
     echo "test/install-learn.sh: FAIL — upgrade (non-fresh, no baseline files) did not learn" >&2
     tail -30 "$UPG_LEARN_OUT" >&2
@@ -333,7 +363,7 @@ echo "test/install-learn.sh: upgrade with no baseline files learned the live box
 #     which --init never touches). Flips the old byte-identical assertion
 #     deliberately — pin the new semantics so the flip is loud.
 privileged_exec /bin/bash -c 'echo 4242 >> /var/lib/box-audit/ports-allowlist.txt'
-pty_install "" > "$UPG_LEARN_OUT" 2>&1
+pty_install_captured "$UPG_LEARN_OUT" ""
 if privileged_exec grep -qxF 4242 /var/lib/box-audit/ports-allowlist.txt; then
     echo "test/install-learn.sh: FAIL — upgrade kept the hand-edited 4242 (learn step must re-learn from live state)" >&2
     privileged_exec cat /var/lib/box-audit/ports-allowlist.txt >&2 || true
@@ -360,7 +390,7 @@ echo "test/install-learn.sh: re-learn summary reports the hand-edit leaving the 
 #     so the TTY leg of the gate is TRUE and any learn would come from the
 #     gate branch itself, not from a missing TTY.
 UPG_BEFORE="$(privileged_exec /usr/bin/sha256sum /var/lib/box-audit/ports-allowlist.txt | awk "{print \$1}")"
-pty_install --ci > "$UPG_LEARN_OUT" 2>&1
+pty_install_captured "$UPG_LEARN_OUT" --ci
 if grep -q "learned baseline (from live box state)" "$UPG_LEARN_OUT"; then
     echo "test/install-learn.sh: FAIL — --ci upgrade ran the learn step (CI must gate upgrades too)" >&2
     tail -30 "$UPG_LEARN_OUT" >&2
@@ -372,7 +402,7 @@ if [[ "$UPG_BEFORE" != "$UPG_AFTER" ]]; then
     exit 1
 fi
 echo "test/install-learn.sh: --ci upgrade did not learn and left the config byte-identical"
-pty_install --no-init > "$UPG_LEARN_OUT" 2>&1
+pty_install_captured "$UPG_LEARN_OUT" --no-init
 if grep -q "learned baseline (from live box state)" "$UPG_LEARN_OUT"; then
     echo "test/install-learn.sh: FAIL — --no-init upgrade ran the learn step" >&2
     tail -30 "$UPG_LEARN_OUT" >&2
@@ -398,7 +428,7 @@ echo "test/install-learn.sh: --no-init upgrade did not learn and left the config
 privileged_exec /bin/bash -c 'rm -rf /var/lib/box-audit /usr/local/bin/box-audit /usr/local/share/box-audit'
 LEARNOUT="$(mktemp)"
 LIB_CLEANUP_PATHS+=("$LEARNOUT")
-plain_install --learn > "$LEARNOUT" 2>&1
+plain_install_captured "$LEARNOUT" --learn
 if ! grep -q "learned baseline (from live box state)" "$LEARNOUT"; then
     echo "test/install-learn.sh: FAIL — --learn (no pty) fresh install did not learn" >&2
     tail -30 "$LEARNOUT" >&2
@@ -433,7 +463,7 @@ echo "test/install-learn.sh: --learn learned config matches the seeded box state
 # defaults (the CI branch of the gate, negative variant). Wipe to fresh first.
 privileged_exec /bin/bash -c 'rm -rf /var/lib/box-audit /usr/local/bin/box-audit /usr/local/share/box-audit'
 CI_LEARNOUT="$(mktemp)"; LIB_CLEANUP_PATHS+=("$CI_LEARNOUT")
-plain_install --ci --learn > "$CI_LEARNOUT" 2>&1
+plain_install_captured "$CI_LEARNOUT" --ci --learn
 if grep -q "learned baseline (from live box state)" "$CI_LEARNOUT"; then
     echo "test/install-learn.sh: FAIL — --ci --learn still ran the learn step (CI must take precedence over the force flag)" >&2
     tail -30 "$CI_LEARNOUT" >&2
