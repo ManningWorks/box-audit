@@ -75,8 +75,9 @@ run_tier "install"            "test/install.sh" "box-audit-install:all"
 # Tier 2 — seeded container, eight-check assertion.
 run_tier "install-seeded"     "test/install-seeded.sh"
 # Tier 2 (issue #71) — install-time baseline learning: fresh interactive
-# install learns the box, --no-init skips it, upgrades never touch a
-# hand-edited allowlist, and the self-documenting remedy text survives
+# install learns the box, --no-init skips it, an upgrade re-learns the
+# baseline too (non-fresh with no config files learns; --ci / --no-init
+# upgrades still don't), and the self-documenting remedy text survives
 # onto the installed binary. Its own minimal image keeps the box state
 # fully controlled (no fail2ban/docker/containerd noise).
 run_tier "install-learn"      "test/install-learn.sh"

@@ -44,6 +44,7 @@ Lynis-style absolute scoring.
   "status": "findings",
   "timestamp": "2026-09-15T14:29:33Z",
   "host": "your-hostname",
+  "config_source": "learned",
   "counts": {
     "suid_count": 9,
     "outbound_remote_count": 3,
@@ -62,6 +63,14 @@ The `counts` block carries the live `suid_count` / `outbound_remote_count` /
 threshold tripped*, and is the source of truth for tomorrow's delta mode
 (see [issue #38](https://github.com/ManningWorks/box-audit/issues/38)).
 Added in 0.7.1.
+
+The `config_source` field says whether the per-box config lookups ran
+against the learned allowlists (`learned`) or at least one of them fell
+back to the built-in defaults (`defaults`) — the machine-readable way to
+distinguish a real `security.new_port` signal from a box whose baseline
+was never learned (remedy: `sudo box-audit --init`). It is reported on
+every run: a persisting `defaults` is evidence about the check's input,
+not noise.
 
 Each finding carries a stable `check_id` (see `box-audit --print-schema`
 for the full table), so downstream tools can branch without parsing the

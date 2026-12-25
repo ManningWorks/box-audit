@@ -414,9 +414,9 @@ if [[ $IS_FRESH_INSTALL -eq 1 ]]; then
     chmod 0755 /var/lib/box-audit
     # Seed the allowlists only if they're missing. These defaults are a
     # common Ubuntu desktop baseline and exist for the paths where the
-    # install does NOT learn the box (upgrades never touch these, and a
-    # fresh --ci / --no-init / non-interactive install keeps them). On a
-    # fresh interactive install the learn step below (issue #71) runs
+    # install does NOT learn the box (--ci / --no-init / non-interactive
+    # installs keep them). On a qualifying interactive install — fresh or
+    # upgrade (issue #71, card t_1d83d094) — the learn step below runs
     # `box-audit --init` and replaces these with the box's actual state —
     # the seeded values are the pre-learn floor, not the end state.
     if [[ ! -f /var/lib/box-audit/ports-allowlist.txt ]]; then
@@ -489,20 +489,27 @@ if [[ $IS_FRESH_INSTALL -eq 1 ]]; then
               /var/lib/box-audit/accept-reasons.txt
 fi
 
-# 1d. Install-time baseline learning (issue #71). Fires ONLY on a fresh
-#     install that is (a) not CI, (b) not --no-init, and (c) interactive
-#     (stdin is a TTY) — OR forced with --learn (the deterministic test
-#     seam; docker exec has no TTY). This is the ONE deliberate write the
-#     installer makes to per-box state: it runs the installed script's own
-#     --init to snapshot the box's real ports / timers / cron.d, so the
-#     verify gate's report reflects the post-learn baseline.
+# 1d. Install-time baseline learning (issue #71). Fires on ANY install —
+#     fresh OR upgrade (card t_1d83d094: the old IS_FRESH_INSTALL gate was
+#     the defect — every box that upgraded rather than fresh-installed was
+#     stuck on the hardcoded five-port fallback, reporting every real
+#     service as a new_port finding) — that is (a) not CI, (b) not
+#     --no-init, and (c) interactive (stdin is a TTY) — OR forced with
+#     --learn (the deterministic test seam; docker exec has no TTY). An
+#     upgrade is exactly when a box's baseline should be re-checked, and
+#     --init is idempotent for a box whose baselines already exist. This is
+#     the ONE deliberate write the installer makes to per-box state: it
+#     runs the installed script's own --init to snapshot the box's real
+#     ports / timers / cron.d, so the verify gate's report reflects the
+#     post-learn baseline.
 #
-#     Upgrades NEVER learn (IS_FRESH_INSTALL gates it) — there is no
-#     "is the config still stock?" heuristic (that inference class has
-#     bitten this repo before). CI / --no-init / non-interactive installs
-#     keep the seeded defaults exactly as before.
+#     There is still no "is the config still stock?" heuristic (that
+#     inference class has bitten this repo before): a qualifying install
+#     re-learns from live state, period. CI / --no-init / non-interactive
+#     installs keep the on-disk config exactly as before; a box left on
+#     defaults says so in every report (config_source in --json).
 LEARN=0
-if [[ $IS_FRESH_INSTALL -eq 1 && $CI_MODE -eq 0 && $NO_INIT -eq 0 ]]; then
+if [[ $CI_MODE -eq 0 && $NO_INIT -eq 0 ]]; then
     if [[ -t 0 || $LEARN_FORCE -eq 1 ]]; then
         LEARN=1
     fi

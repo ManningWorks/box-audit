@@ -4,10 +4,11 @@
 #   bash test/install-learn.sh [image-tag]
 #
 # Proves the ONE deliberate write the installer makes — snapshotting the
-# box's real state on a fresh interactive install — and its negative
+# box's real state on a qualifying interactive install, fresh OR upgrade —
+# and its negative
 # variants (per AGENTS.md: every new gate gets the negative that proves
 # its teeth). The learn step is driven by the installer's own TTY gate
-# (fresh + interactive + non-CI, or forced with --learn), so a pty is
+# (interactive + non-CI, or forced with --learn), so a pty is
 # needed: `docker exec` carries no TTY, and the tier-1 --ci surface is
 # deliberately non-interactive. We boot a privileged systemd container
 # (the same surface install-seeded.sh uses) and install through `script`,
@@ -32,8 +33,15 @@
 #      findings, on the real install surface).
 #   3. `--no-init` skips learning: a fresh reinstall with the flag keeps
 #      the seeded generic ports (22 53 80 443 631), not the learned 17777.
-#   4. an upgrade (non-fresh) install leaves a hand-edited allowlist
-#      byte-identical and does NOT run the learn step.
+#   4. an upgrade LEARNS now (card t_1d83d094): a non-fresh install with no
+#      baseline files learns anyway, and a hand-edited value is re-learned
+#      away — the learn step reflects the box's live state. The old
+#      "upgrades never learn / byte-identical allowlist" contract was the
+#      defect this card fixes (every upgraded box was stuck on the hardcoded
+#      five-port fallback, reporting every real service as a new port) and
+#      is deliberately reversed here. The CI and --no-init gates SURVIVE:
+#      a --ci / --no-init upgrade still does not learn and leaves the
+#      on-disk config byte-identical.
 #   5. `--learn` (no pty) forces the learn step on a fresh install — the
 #      deterministic test seam the flag exists for (docker exec has no TTY):
 #      a fresh non-interactive install that would NOT learn (no -t 0) learns
@@ -202,26 +210,85 @@ if privileged_exec grep -qxF 17777 /var/lib/box-audit/ports-allowlist.txt; then
 fi
 echo "test/install-learn.sh: --no-init skipped learning (seeded generic ports kept, no learn step)"
 
-# --- 4. upgrade leaves allowlists byte-identical and does not learn ----------
-# Hand-edit the allowlist (simulating a customized box), snapshot its hash,
-# reinstall (non-fresh upgrade path), and assert the file is byte-identical
-# and the learn step did not run.
+# --- 4. upgrade LEARNS: non-fresh install with no baseline files -------------
+# (card t_1d83d094) The IS_FRESH_INSTALL gate is gone from the learn step —
+# an upgrade is exactly when a box's baseline should be re-checked, and
+# --init is idempotent for a box whose baselines already exist. This is the
+# deliberate REVERSAL of the contract this section used to pin ("upgrade
+# leaves a hand-edited allowlist byte-identical and does not learn"): that
+# behavior IS the defect.
+
+# 4a. Non-fresh install with NO baseline files learns anyway. State from
+#     section 3: binary installed (so the next install is an upgrade),
+#     seeded generic defaults on disk. Delete the per-box config files to
+#     reproduce the defect state an upgraded box is in (no learned
+#     baseline — the upgrade path never seeded and never learned), then
+#     upgrade interactively.
+privileged_exec /bin/bash -c 'rm -f /var/lib/box-audit/ports-allowlist.txt /var/lib/box-audit/timers-baseline.txt /var/lib/box-audit/outbound-threshold.conf /var/lib/box-audit/cron-d-allowlist.txt /var/lib/box-audit/suid-threshold.conf'
+UPG_LEARN_OUT="$(mktemp)"
+LIB_CLEANUP_PATHS+=("$UPG_LEARN_OUT")
+pty_install "" > "$UPG_LEARN_OUT" 2>&1
+if ! grep -q "learned baseline (from live box state)" "$UPG_LEARN_OUT"; then
+    echo "test/install-learn.sh: FAIL — upgrade (non-fresh, no baseline files) did not learn" >&2
+    tail -30 "$UPG_LEARN_OUT" >&2
+    exit 1
+fi
+if ! privileged_exec grep -qxF 17777 /var/lib/box-audit/ports-allowlist.txt; then
+    echo "test/install-learn.sh: FAIL — upgrade learned ports-allowlist lacks seeded port 17777" >&2
+    privileged_exec cat /var/lib/box-audit/ports-allowlist.txt >&2 || true
+    exit 1
+fi
+echo "test/install-learn.sh: upgrade with no baseline files learned the live box state (17777)"
+
+# 4b. A hand-edited allowlist is re-learned away: the learn step runs --init
+#     against LIVE state, so the baseline reflects the box, not stale hand
+#     edits (operator customization rides --accept-* / accept-reasons.txt,
+#     which --init never touches). Flips the old byte-identical assertion
+#     deliberately — pin the new semantics so the flip is loud.
 privileged_exec /bin/bash -c 'echo 4242 >> /var/lib/box-audit/ports-allowlist.txt'
-BEFORE="$(privileged_exec /usr/bin/sha256sum /var/lib/box-audit/ports-allowlist.txt | awk "{print \$1}")"
-UPG_OUT="$(mktemp)"
-LIB_CLEANUP_PATHS+=("$UPG_OUT")
-pty_install "" > "$UPG_OUT" 2>&1
-AFTER="$(privileged_exec /usr/bin/sha256sum /var/lib/box-audit/ports-allowlist.txt | awk "{print \$1}")"
-if [[ "$BEFORE" != "$AFTER" ]]; then
-    echo "test/install-learn.sh: FAIL — upgrade changed ports-allowlist.txt ($BEFORE -> $AFTER)" >&2
+pty_install "" > "$UPG_LEARN_OUT" 2>&1
+if privileged_exec grep -qxF 4242 /var/lib/box-audit/ports-allowlist.txt; then
+    echo "test/install-learn.sh: FAIL — upgrade kept the hand-edited 4242 (learn step must re-learn from live state)" >&2
+    privileged_exec cat /var/lib/box-audit/ports-allowlist.txt >&2 || true
     exit 1
 fi
-if grep -q "learned baseline (from live box state)" "$UPG_OUT"; then
-    echo "test/install-learn.sh: FAIL — upgrade (non-fresh) ran the learn step" >&2
-    tail -30 "$UPG_OUT" >&2
+if ! privileged_exec grep -qxF 17777 /var/lib/box-audit/ports-allowlist.txt; then
+    echo "test/install-learn.sh: FAIL — upgrade re-learn lost the live port 17777" >&2
+    privileged_exec cat /var/lib/box-audit/ports-allowlist.txt >&2 || true
     exit 1
 fi
-echo "test/install-learn.sh: upgrade left the hand-edited allowlist byte-identical and did not learn"
+echo "test/install-learn.sh: upgrade re-learned the baseline (hand-edit 4242 replaced by live state)"
+
+# 4c. Negatives on the upgrade path: --ci and --no-init upgrades still do
+#     NOT learn (the CI / NO_INIT gates survive the IS_FRESH_INSTALL
+#     removal) and leave the on-disk config byte-identical. Run with a pty
+#     so the TTY leg of the gate is TRUE and any learn would come from the
+#     gate branch itself, not from a missing TTY.
+UPG_BEFORE="$(privileged_exec /usr/bin/sha256sum /var/lib/box-audit/ports-allowlist.txt | awk "{print \$1}")"
+pty_install --ci > "$UPG_LEARN_OUT" 2>&1
+if grep -q "learned baseline (from live box state)" "$UPG_LEARN_OUT"; then
+    echo "test/install-learn.sh: FAIL — --ci upgrade ran the learn step (CI must gate upgrades too)" >&2
+    tail -30 "$UPG_LEARN_OUT" >&2
+    exit 1
+fi
+UPG_AFTER="$(privileged_exec /usr/bin/sha256sum /var/lib/box-audit/ports-allowlist.txt | awk "{print \$1}")"
+if [[ "$UPG_BEFORE" != "$UPG_AFTER" ]]; then
+    echo "test/install-learn.sh: FAIL — --ci upgrade changed ports-allowlist.txt ($UPG_BEFORE -> $UPG_AFTER)" >&2
+    exit 1
+fi
+echo "test/install-learn.sh: --ci upgrade did not learn and left the config byte-identical"
+pty_install --no-init > "$UPG_LEARN_OUT" 2>&1
+if grep -q "learned baseline (from live box state)" "$UPG_LEARN_OUT"; then
+    echo "test/install-learn.sh: FAIL — --no-init upgrade ran the learn step" >&2
+    tail -30 "$UPG_LEARN_OUT" >&2
+    exit 1
+fi
+UPG_AFTER="$(privileged_exec /usr/bin/sha256sum /var/lib/box-audit/ports-allowlist.txt | awk "{print \$1}")"
+if [[ "$UPG_BEFORE" != "$UPG_AFTER" ]]; then
+    echo "test/install-learn.sh: FAIL — --no-init upgrade changed ports-allowlist.txt ($UPG_BEFORE -> $UPG_AFTER)" >&2
+    exit 1
+fi
+echo "test/install-learn.sh: --no-init upgrade did not learn and left the config byte-identical"
 
 # --- 5. --learn (no pty) FORCES the learn step on a fresh install -----------
 # The --learn force flag exists so the suites can drive the learn path
@@ -264,8 +331,9 @@ fi
 echo "test/install-learn.sh: --learn learned config matches the seeded box state (17777 / probe-timer / probe-learn-test)"
 
 # --- 6. --ci --learn does NOT learn (CI precedence over the force flag) -----
-# The learn gate is IS_FRESH_INSTALL && !CI_MODE && !NO_INIT && (-t 0 || LEARN_FORCE).
-# CI_MODE is checked before LEARN_FORCE, so --learn must NOT override the CI
+# The learn gate is !CI_MODE && !NO_INIT && (-t 0 || LEARN_FORCE) — the
+# IS_FRESH_INSTALL leg is gone (card t_1d83d094). CI_MODE is still checked
+# before LEARN_FORCE, so --learn must NOT override the CI
 # no-learn contract: a fresh --ci install with --learn keeps the seeded generic
 # defaults (the CI branch of the gate, negative variant). Wipe to fresh first.
 privileged_exec /bin/bash -c 'rm -rf /var/lib/box-audit /usr/local/bin/box-audit /usr/local/share/box-audit'

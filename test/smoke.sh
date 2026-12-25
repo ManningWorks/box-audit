@@ -62,6 +62,66 @@ else
     fail "--json not valid on the no-fail2ban path"
 fi
 
+# --- config_source in --json (card t_1d83d094: upgrades never learn) --------
+# The per-box config lookups fall back to built-in defaults when a config
+# file is missing/unreadable/invalid; note_default_used() records each
+# fallback into a run-scoped flag file and main() routes it into the --json
+# document as config_source: learned|defaults — so consumers can distinguish
+# "N new ports" (learned baseline, real signal) from "no baseline was ever
+# learned" (the hardcoded fallback; the finding is about the check's input).
+# The retired .defaults-notice-printed sentinel fired once ever, into a
+# journal stream nobody reads; this field is the per-report replacement.
+CS_JSON="$(mktemp /tmp/smoke-cs.XXXXXX)"
+bash "$SCRIPT" --json > "$CS_JSON" 2>/dev/null
+CS_VAL="$(CS_JSON="$CS_JSON" python3 -c '
+import json, os
+d = json.load(open(os.environ["CS_JSON"]))
+print(d.get("config_source", "<missing>"))
+' 2>/dev/null)"
+if [[ "$CS_VAL" == "learned" || "$CS_VAL" == "defaults" ]]; then
+    ok "--json carries config_source (got: $CS_VAL)"
+else
+    fail "--json config_source missing or not learned|defaults (got: $CS_VAL)"
+fi
+# The defaults end of the enum is deterministic on a bare runner: no
+# /var/lib/box-audit at all means every lookup must have fallen back. On a
+# host with a live install the value legitimately depends on that install's
+# config state, so the exact-value pin is guarded (the learned end is pinned
+# by tier 2's assert-json.py on the seeded container).
+if [[ ! -e /var/lib/box-audit ]]; then
+    if [[ "$CS_VAL" == "defaults" ]]; then
+        ok "no /var/lib/box-audit -> config_source is defaults"
+    else
+        fail "no /var/lib/box-audit but config_source is not defaults (got: $CS_VAL)"
+    fi
+else
+    ok "config_source defaults pin skipped: /var/lib/box-audit exists (live install)"
+fi
+rm -f "$CS_JSON"
+
+# Unit: the recorder the JSON field reads. note_default_used must append to
+# the run-scoped flag file on EVERY fallback (no suppression — the sentinel
+# gate is retired), and must not crash when main() never created the flag
+# (direct callers; the guarded append lands on /dev/null). Sourced in a
+# subshell, same pattern as the persist-sidecar test above.
+CS_FLAG_DIR="$(mktemp -d /tmp/smoke-csflag.XXXXXX)"
+(
+  set +u
+  source "$REPO/scripts/box-audit.sh" 2>/dev/null
+  export CONFIG_DEFAULTS_FLAG="$CS_FLAG_DIR/flag"  # consumed by note_default_used (sourced below)
+  note_default_used
+  note_default_used
+  unset CONFIG_DEFAULTS_FLAG
+  note_default_used >/dev/null 2>&1   # unset var must degrade, not crash (appends to /dev/null)
+) >/dev/null 2>&1
+CS_FLAG_LINES="$(wc -l < "$CS_FLAG_DIR/flag" 2>/dev/null | tr -d ' ')"
+if [[ "$CS_FLAG_LINES" == "2" ]]; then
+    ok "note_default_used records each fallback into the run-scoped flag file (no suppression)"
+else
+    fail "note_default_used flag-file recording broken (expected 2 lines, got: $CS_FLAG_LINES)"
+fi
+rm -rf "$CS_FLAG_DIR"
+
 # --- help / version --------------------------------------------------------
 if check "--help exits 0" '^0$' bash "$SCRIPT" --help; then
     if [[ "$OUT" == *"Usage:"* ]]; then ok "--help prints usage"; else fail "--help output missing 'Usage:'"; fi
