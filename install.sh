@@ -329,10 +329,26 @@ grant_boxaudit_read_perms() {
 # way it always has. We return the learned summary as stdout.
 learn_baseline() {
     local out
+    # F1 (security audit t_0af7815f): a re-learn is an AMNESTY — whatever
+    # is live at that moment is blessed into the baseline. The operator's
+    # only signal that a hand-edited value just LOST trust (or new noise
+    # just gained it) is the OLD-vs-NEW delta below; the full learned
+    # list alone is the squint-at-17-ports failure mode. "old" is what's
+    # on disk before the re-learn — the seeded generic set on a fresh
+    # install, the previous baseline (plus any hand-edits) on an upgrade.
+    # Best-effort: a missing/unreadable old file just means no
+    # "removed" side to the delta.
+    local old_ports new_ports
+    # LC_ALL=C sort -u (NOT sort -un): comm compares bytewise in the C
+    # locale; numeric sort would cross multi-digit ports (53 vs 443)
+    # and comm would refuse the input. Set difference does not care
+    # about order, only consistent sort.
+    old_ports=$(LC_ALL=C grep -vE '^[[:space:]]*(#|$)' /var/lib/box-audit/ports-allowlist.txt 2>/dev/null | LC_ALL=C sort -u) || old_ports=""
     if ! out=$("$SCRIPT_DST" --init 2>&1); then
         say "  learning baseline: skipped (box-audit --init failed): $out"
         return 0
     fi
+    new_ports=$(LC_ALL=C grep -vE '^[[:space:]]*(#|$)' /var/lib/box-audit/ports-allowlist.txt 2>/dev/null | LC_ALL=C sort -u) || new_ports=""
     say "  learned baseline (from live box state):"
     # Echo the --init line(s) indented. The seeded vs unchanged report is
     # the operator's signal for whether the box matched the seeded
@@ -347,6 +363,20 @@ learn_baseline() {
     say "    ports:   ${ports:-<none>}"
     say "    timers:  ${timers:-<none>}"
     say "    cron.d:  ${crond:-<none>}"
+    # F1: the delta — the visible line for values GAINING / LOSING trust.
+    # comm needs sorted input (both lists are already LC_ALL=C sort -u,
+    # matching comm's bytewise comparison); sed drops the single blank
+    # line printf emits for an empty list, which comm would otherwise
+    # pair against nothing and report as a change.
+    local added removed
+    added=$(LC_ALL=C comm -13 <(printf '%s\n' "$old_ports" | sed '/^[[:space:]]*$/d') \
+                            <(printf '%s\n' "$new_ports" | sed '/^[[:space:]]*$/d') \
+             | tr '\n' ' ' | sed -E 's/[[:space:]]+$//')
+    removed=$(LC_ALL=C comm -23 <(printf '%s\n' "$old_ports" | sed '/^[[:space:]]*$/d') \
+                            <(printf '%s\n' "$new_ports" | sed '/^[[:space:]]*$/d') \
+             | tr '\n' ' ' | sed -E 's/[[:space:]]+$//')
+    say "    ports delta: added:   ${added:-—}"
+    say "    ports delta: removed: ${removed:-—}"
     return 0
 }
 
@@ -410,13 +440,17 @@ install_file "$VERSION_MARKER" 0644 "$VERSION" || true
 #     baseline; install.sh pre-creates it here so the helper-config files
 #     land in one place either way.
 if [[ $IS_FRESH_INSTALL -eq 1 ]]; then
-    mkdir -p /var/lib/box-audit
-    chmod 0755 /var/lib/box-audit
+    # install -d -m 0755, not mkdir -p + a separate chmod (security audit
+    # F3): a permissive operator umask (0002) makes mkdir land a
+    # group/world-writable dir BEFORE the chmod lands, and the chmod is a
+    # separate syscall a non-root reader can race to pre-plant / symlink
+    # redirect into. install -d pins the mode atomically at creation.
+    /usr/bin/install -d -m 0755 /var/lib/box-audit
     # Seed the allowlists only if they're missing. These defaults are a
     # common Ubuntu desktop baseline and exist for the paths where the
-    # install does NOT learn the box (upgrades never touch these, and a
-    # fresh --ci / --no-init / non-interactive install keeps them). On a
-    # fresh interactive install the learn step below (issue #71) runs
+    # install does NOT learn the box (--ci / --no-init / non-interactive
+    # installs keep them). On a qualifying interactive install — fresh or
+    # upgrade (issue #71, card t_1d83d094) — the learn step below runs
     # `box-audit --init` and replaces these with the box's actual state —
     # the seeded values are the pre-learn floor, not the end state.
     if [[ ! -f /var/lib/box-audit/ports-allowlist.txt ]]; then
@@ -489,29 +523,47 @@ if [[ $IS_FRESH_INSTALL -eq 1 ]]; then
               /var/lib/box-audit/accept-reasons.txt
 fi
 
-# 1d. Install-time baseline learning (issue #71). Fires ONLY on a fresh
-#     install that is (a) not CI, (b) not --no-init, and (c) interactive
-#     (stdin is a TTY) — OR forced with --learn (the deterministic test
-#     seam; docker exec has no TTY). This is the ONE deliberate write the
-#     installer makes to per-box state: it runs the installed script's own
-#     --init to snapshot the box's real ports / timers / cron.d, so the
-#     verify gate's report reflects the post-learn baseline.
+# 1d. Install-time baseline learning (issue #71). Fires on ANY install —
+#     fresh OR upgrade (card t_1d83d094: the old IS_FRESH_INSTALL gate was
+#     the defect — every box that upgraded rather than fresh-installed was
+#     stuck on the hardcoded five-port fallback, reporting every real
+#     service as a new_port finding) — that is (a) not CI, (b) not
+#     --no-init, and (c) interactive (stdin is a TTY) — OR forced with
+#     --learn (the deterministic test seam; docker exec has no TTY). An
+#     upgrade is exactly when a box's baseline should be re-checked, and
+#     --init is idempotent for a box whose baselines already exist. This is
+#     the ONE deliberate write the installer makes to per-box state: it
+#     runs the installed script's own --init to snapshot the box's real
+#     ports / timers / cron.d, so the verify gate's report reflects the
+#     post-learn baseline.
 #
-#     Upgrades NEVER learn (IS_FRESH_INSTALL gates it) — there is no
-#     "is the config still stock?" heuristic (that inference class has
-#     bitten this repo before). CI / --no-init / non-interactive installs
-#     keep the seeded defaults exactly as before.
+#     There is still no "is the config still stock?" heuristic (that
+#     inference class has bitten this repo before): a qualifying install
+#     re-learns from live state, period. CI / --no-init / non-interactive
+#     installs keep the on-disk config exactly as before; a box left on
+#     defaults says so in every report (config_source in --json).
 LEARN=0
-if [[ $IS_FRESH_INSTALL -eq 1 && $CI_MODE -eq 0 && $NO_INIT -eq 0 ]]; then
+if [[ $CI_MODE -eq 0 && $NO_INIT -eq 0 ]]; then
     if [[ -t 0 || $LEARN_FORCE -eq 1 ]]; then
         LEARN=1
     fi
 fi
+# F3 drift repair (security audit t_0af7815f): an UPGRADE leaves the
+# existing dir's mode whatever the pre-upgrade install or a manual edit
+# left it at, and the learn rewrite below plus the verify gate's first
+# audit both read/use the dir before anything else re-pins it. Re-pin
+# atomically (install -d is idempotent — it also creates the dir when
+# absent, e.g. an upgrade of an install that predates the pre-create
+# step) BEFORE the first consumer of the dir in this run.
+/usr/bin/install -d -m 0755 /var/lib/box-audit
 if [[ $LEARN -eq 1 ]]; then
     learn_baseline
-    # --init rewrites the allowlists via `>` (preserving the 0644 mode the
-    # seed block set) and resets the two thresholds; re-assert the group-
-    # readable mode so the artifact perm model holds after the rewrite.
+    # --init writes the allowlists atomically (temp+rename, each tmp
+    # pinned 0644 before the rename — see the init arm in box-audit.sh)
+    # and resets the two thresholds. Re-assert the 0644 here as defense
+    # in depth: the installer is a SECOND source of truth for the
+    # artifact perm model, so a regression in the script's tmp pinning
+    # is still caught here rather than silently landing a wrong mode.
     chmod 0644 /var/lib/box-audit/ports-allowlist.txt \
               /var/lib/box-audit/timers-baseline.txt \
               /var/lib/box-audit/outbound-threshold.conf \
@@ -519,9 +571,16 @@ if [[ $LEARN -eq 1 ]]; then
               /var/lib/box-audit/suid-threshold.conf
 fi
 
-say "  running first audit as root (builds the integrity baseline)…"
-"$SCRIPT_DST" > /dev/null || true   # exit 1 = findings, which is fine
-say "  done. Findings, if any, are the tool working."
+# First audit: the verify gate below IS the first audit (step 5's
+# systemctl start runs `box-audit --json` as root and writes
+# /var/log/box-audit/latest.json). The pre-verify standalone run that
+# lived here was removed (security audit t_0af7815f): it ran BEFORE the
+# log dir existed and discarded its output, and — once --init drops the
+# .learned-at learn-event marker — it CONSUMED the marker, so the
+# verify gate's latest.json (the report the operator and the digest
+# actually see) never carried the security.baseline_learned finding.
+# The gate run consumes the marker one-shot instead, and its
+# report_integrity() pass builds the integrity baseline the same way.
 
 # 2. Log dir before the first service run, or the run fails on output.
 mkdir -p "$LOG_DIR"
@@ -578,7 +637,20 @@ fi
 # 5. Verify gate — no pass, no "done". A timer failing silently every morning
 #    hands the user false peace of mind, the opposite of what an audit is for.
 say "verify gate:"
-systemctl start box-audit.service
+# The verify gate is a deliberate operator action, not an automated retry
+# loop — but back-to-back installs (a suite that installs five times in a
+# row, or an operator re-running the installer seconds after a failed
+# start) can trip systemd's start-limit (default 5 starts per 10s →
+# start-limit-hit). That is a rate-limit artifact, not a broken audit,
+# and repeated verify gates are exactly the scenario it bites. Absorb it
+# with the remedy systemd's own error message names (reset-failed +
+# start), one retry only: a genuinely failing audit fails the retry too,
+# and the Result check below still dies.
+if ! systemctl start box-audit.service; then
+    say "  start rate-limited (start-limit-hit?) — reset-failed + one retry:"
+    systemctl reset-failed box-audit.service 2>/dev/null || true
+    systemctl start box-audit.service 2>/dev/null || true
+fi
 RESULT="$(systemctl show box-audit.service -p Result --value)"
 STATUS="$(systemctl show box-audit.service -p ExecMainStatus --value)"
 [[ "$RESULT" == "success" && "$STATUS" == "0" ]] \

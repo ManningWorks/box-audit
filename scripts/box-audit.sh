@@ -79,8 +79,10 @@ INTEGRITY_TARGETS=(
 )
 
 # --- CLI flags -----------------------------------------------------------
-# --json   : emit machine-readable JSON to stdout (one object with findings[]
-#            and a sibling counts block added in 0.7.1) instead of the
+# --json   : emit machine-readable JSON to stdout (one object with findings[],
+#            a sibling counts block added in 0.7.1, and a config_source field
+#            saying whether the per-box config lookups read the learned
+#            allowlists or fell back to built-in defaults) instead of the
 #            human-readable Telegram-formatted text. Use when piping into
 #            a webhook / Slack / Discord / Pushover / etc. so the downstream
 #            tool can format the message itself.
@@ -129,8 +131,13 @@ Usage: $(/usr/bin/basename "$0") [OPTIONS]
 
   (default)   Human-readable report suitable for Telegram / Discord.
   --json      Machine-readable JSON to stdout, e.g. for webhook delivery.
-             Top-level keys: status, timestamp, host, counts, findings, raw_output.
-             The 'counts' block (added 0.7.1, issue #38) carries the live
+             Top-level keys: status, timestamp, host, config_source, counts, findings, raw_output.
+             'config_source' is learned|defaults — whether the per-box config
+             lookups read the learned allowlists or any of them fell back to
+             the built-in defaults (remedy: sudo box-audit --init). Fails
+             closed to defaults if the run's recorder was unavailable
+             (mktemp failure). The
+             'counts' block (added 0.7.1, issue #38) carries the live
              suid_count / outbound_remote_count / security_pending values
              regardless of whether the absolute check tripped; it is the
              source of truth for next-day delta mode. Consumers that ignore
@@ -282,12 +289,23 @@ EOF
         # suid-threshold.conf. The helpers below read them, falling back to
         # small built-in defaults when the file is missing
         # (fresh install before --init ran; or just-installed agent-path clone).
-        # Each first-miss per run prints a one-time stderr note telling the user
-        # how to populate them. The gate is a sentinel file (see
-        # note_default_used) because all helpers are called via $(...)
+        # Each miss prints a stderr note telling the user how to populate
+        # them AND records the fallback into a run-scoped flag file (see
+        # note_default_used) that the --json document reports as
+        # config_source: defaults — a persisting condition belongs in every
+        # report, not in a fire-once notice. If the flag file itself is
+        # unavailable (mktemp failed in main()), the --json branch fails
+        # CLOSED to defaults: a run that cannot record its fallbacks
+        # cannot claim they didn't happen (security audit F4). The flag
+        # is a file, not a
+        # variable, because all helpers are called via $(...)
         # command substitution — an in-process variable would be lost when
         # the subshell exits.
-        CONFIG_DIR="/var/lib/box-audit"
+        # BOXAUDIT_CONFIG_DIR: env-overridable for the smoke suite's
+        # config_source / learn-marker tests, same shape as
+        # BOXAUDIT_LOCK_DIR — the test points the lookups at a scratch
+        # dir it owns instead of the root-only /var/lib/box-audit.
+        CONFIG_DIR="${BOXAUDIT_CONFIG_DIR:-/var/lib/box-audit}"
         PORTS_FILE="$CONFIG_DIR/ports-allowlist.txt"
         TIMERS_FILE="$CONFIG_DIR/timers-baseline.txt"
         OUTBOUND_FILE="$CONFIG_DIR/outbound-threshold.conf"
@@ -302,6 +320,21 @@ EOF
         # and it is therefore left OUT of config_hashes below (which fingerprints
         # exactly the five files --init rewrites, no more).
         REASONS_FILE="$CONFIG_DIR/accept-reasons.txt"
+        # Learn-event marker (security audit t_0af7815f F1): the init)
+        # arm drops this file on EVERY --init (a re-learn is an amnesty —
+        # whatever is live at that moment is blessed into the baseline,
+        # permanently); the FIRST audit run after the learn consumes it
+        # (rm) and reports the event as an info finding
+        # (security.baseline_learned), so the blessing lands in
+        # latest.json / the digest instead of being report-invisible.
+        # Same run-scoped flag-file class as the retired
+        # .defaults-notice-printed sentinel: written by one path,
+        # consumed by another, absence = the quiet state. Deliberately
+        # OUT of config_hashes (which fingerprints exactly the five
+        # files --init rewrites) and NOT seeded by install.sh — seeding
+        # it would make every fresh install report a learn that never
+        # happened.
+        LEARNED_AT_FILE="$CONFIG_DIR/.learned-at"
         # Content fingerprints of the five config files, one digest per line
         # in a fixed order, 'missing' for a file that does not exist. --init
         # hashes the set before and after its rewrite: identical outputs mean
@@ -323,16 +356,20 @@ EOF
             done
         }
         note_default_used() {
-            # Gate via a sentinel file rather than an in-process variable.
-            # The five helpers are all called via $(...) command substitution,
-            # which runs in a subshell — any variable set inside is discarded
-            # when the subshell exits, so an in-process gate like
-            # CONFIG_NOTICE_PRINTED resets between calls. The sentinel survives
-            # across runs and across subshells; --init clears it so a fresh
-            # learn-box pass starts clean.
-            local _sentinel="/var/lib/box-audit/.defaults-notice-printed"
-            [[ -f "$_sentinel" ]] && return 0
-            : > "$_sentinel"
+            # Record the fallback into the run-scoped flag file (mktemp'd in
+            # main(); the --json branch reads it to set config_source:
+            # defaults) instead of gating a one-shot notice via a sentinel.
+            # The retired sentinel (.defaults-notice-printed) fired once per
+            # BOX — on 2026-09-16, into a journal stream nobody reads — while
+            # a persisting condition is evidence about the check's input and
+            # belongs in every report (card t_1d83d094). The flag is a file,
+            # not a variable: the helpers run inside $(...) command
+            # substitution, so an in-process flag would be discarded when
+            # each subshell exits. The guarded default keeps direct calls
+            # (smoke suite) safe when main() never created the flag; there
+            # is no suppression — the condition repeats until it stops
+            # being true.
+            printf 'defaults\n' >> "${CONFIG_DEFAULTS_FLAG:-/dev/null}" 2>/dev/null || :
             echo "box-audit: no /var/lib/box-audit config, using built-in defaults — run 'sudo box-audit --init' to learn your box" >&2
         }
         get_ports_allowlist() {
@@ -502,7 +539,12 @@ EOF
                     ;;
             esac
             [[ $EUID -eq 0 ]] || { echo "box-audit: manage commands require root (sudo)" >&2; exit 1; }
-            /usr/bin/mkdir -p "$CONFIG_DIR" || { echo "box-audit: cannot create $CONFIG_DIR" >&2; exit 1; }
+            # install -d -m 0755, not bare mkdir -p (security audit F3):
+            # a permissive operator umask would otherwise land a
+            # group/world-writable dir — the enabler for non-root
+            # pre-plant / symlink redirect on the init writes below.
+            # Idempotent, and it also repairs a drifted existing dir.
+            /usr/bin/install -d -m 0755 "$CONFIG_DIR" || { echo "box-audit: cannot create $CONFIG_DIR" >&2; exit 1; }
             case "$MANAGE_MODE" in
                 init)
                     # Fingerprint the config set before rewriting so the final
@@ -514,17 +556,32 @@ EOF
                     # drifted defaults) falls through to the existing output.
                     local init_hashes_before
                     init_hashes_before="$(config_hashes)"
+                    # Atomic write-then-rename for all five files (security
+                    # audit F2): the manage path exits BEFORE the audit's
+                    # flock (main_manage returns at the bottom of this case),
+                    # so a --init racing the daily timer must never leave a
+                    # truncated file behind — readers see the old file or the
+                    # new one, never a torn one. Each tmp is pinned 0644
+                    # before the rename: rename replaces the inode, so a
+                    # permissive-umask tmp would otherwise land a
+                    # world-writable allowlist (F3's class).
                     /usr/bin/ss -tlnH 2>/dev/null \
                         | /usr/bin/awk '{print $4}' | /usr/bin/grep -oP ':\K\d+$' \
-                        | /usr/bin/sort -un > "$PORTS_FILE"
+                        | /usr/bin/sort -un > "$PORTS_FILE.tmp$$"
+                    /usr/bin/chmod 0644 "$PORTS_FILE.tmp$$"
+                    /usr/bin/mv -f "$PORTS_FILE.tmp$$" "$PORTS_FILE"
                     /usr/bin/systemctl list-timers --all --no-pager --no-legend --output json 2>/dev/null \
                         | /usr/bin/python3 -c '
 import sys, json
 for row in json.load(sys.stdin):
     u = row.get("unit", "")
     if u.endswith(".timer"):
-        print(u)' > "$TIMERS_FILE"
-                    /usr/bin/printf '25\n' > "$OUTBOUND_FILE"
+        print(u)' > "$TIMERS_FILE.tmp$$"
+                    /usr/bin/chmod 0644 "$TIMERS_FILE.tmp$$"
+                    /usr/bin/mv -f "$TIMERS_FILE.tmp$$" "$TIMERS_FILE"
+                    /usr/bin/printf '25\n' > "$OUTBOUND_FILE.tmp$$"
+                    /usr/bin/chmod 0644 "$OUTBOUND_FILE.tmp$$"
+                    /usr/bin/mv -f "$OUTBOUND_FILE.tmp$$" "$OUTBOUND_FILE"
                     # cron.d allowlist: learn the box's actual current
                     # /etc/cron.d/ contents, but make sure the four standard
                     # names are present too.
@@ -532,18 +589,38 @@ for row in json.load(sys.stdin):
                         /usr/bin/ls /etc/cron.d/ 2>/dev/null | /usr/bin/sort -u
                         /usr/bin/printf 'anacron\ne2scrub_all\nsysstat\n0hourly\n'
                     } | /usr/bin/sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' \
-                        | /usr/bin/awk 'NF && !seen[$0]++' > "$CRON_D_ALLOWLIST_FILE"
-                    /usr/bin/printf '30\n' > "$SUID_THRESHOLD_FILE"
-                    # --init has now produced a fresh, accurate config — clear
-                    # the defaults-notice sentinel so the next run starts with
-                    # a clean slate (no notice unless something is missing
-                    # again).
-                    /usr/bin/rm -f /var/lib/box-audit/.defaults-notice-printed
+                        | /usr/bin/awk 'NF && !seen[$0]++' > "$CRON_D_ALLOWLIST_FILE.tmp$$"
+                    /usr/bin/chmod 0644 "$CRON_D_ALLOWLIST_FILE.tmp$$"
+                    /usr/bin/mv -f "$CRON_D_ALLOWLIST_FILE.tmp$$" "$CRON_D_ALLOWLIST_FILE"
+                    /usr/bin/printf '30\n' > "$SUID_THRESHOLD_FILE.tmp$$"
+                    /usr/bin/chmod 0644 "$SUID_THRESHOLD_FILE.tmp$$"
+                    /usr/bin/mv -f "$SUID_THRESHOLD_FILE.tmp$$" "$SUID_THRESHOLD_FILE"
                     if [[ "$(config_hashes)" == "$init_hashes_before" ]]; then
                         echo "box-audit: config unchanged at $CONFIG_DIR"
                     else
                         echo "box-audit: seeded $PORTS_FILE, $TIMERS_FILE, $OUTBOUND_FILE, $CRON_D_ALLOWLIST_FILE, $SUID_THRESHOLD_FILE"
                     fi
+                    # Learn-event marker (security audit F1): every --init is
+                    # an amnesty — the recurring kind, since every qualifying
+                    # upgrade re-learns — so drop the marker whether or not
+                    # the rewrite changed anything, with what was blessed.
+                    # The FIRST audit after the learn consumes it one-shot and
+                    # reports the event (report_security). Same atomic
+                    # write-then-rename pattern as above; 0600, like the
+                    # other run-scoped flag files (mktemp's mode), not the
+                    # operator-editable 0644 config model.
+                    # One line: timestamp, then the blessed counts. The
+                    # consumer (report_security) reads exactly head -1 —
+                    # a two-line marker would report "?: ?" (the counts
+                    # live on the line it never reads).
+                    /usr/bin/printf '%s ports=%s timers=%s cron.d=%s\n' \
+                        "$(/usr/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                        "$(/usr/bin/wc -l < "$PORTS_FILE" | /usr/bin/tr -d ' ')" \
+                        "$(/usr/bin/wc -l < "$TIMERS_FILE" | /usr/bin/tr -d ' ')" \
+                        "$(/usr/bin/wc -l < "$CRON_D_ALLOWLIST_FILE" | /usr/bin/tr -d ' ')" \
+                        > "$LEARNED_AT_FILE.tmp$$"
+                    /usr/bin/chmod 0600 "$LEARNED_AT_FILE.tmp$$"
+                    /usr/bin/mv -f "$LEARNED_AT_FILE.tmp$$" "$LEARNED_AT_FILE"
                     ;;
                 accept-port)
                     [[ -f "$PORTS_FILE" ]] || /usr/bin/install -D -m 0644 /dev/null "$PORTS_FILE"
@@ -895,6 +972,7 @@ out = {
         "security.ssh_fails":            "SSH auth failures in last 24h",
         "security.sudo_fails":           "sudo auth failures in last 24h",
         "security.new_port":             "open port not in ports-allowlist",
+        "security.baseline_learned":     "baseline (re-)learned from live state — amnesty event, reported once on the first run after the learn",
         "security.outbound_remote_count":"non-LAN remote IPs established",
         "security.outbound_remote_count_v6":"non-LAN IPv6 remote IPs established (separate from the combined v4+v6 count)",
         "security.outbound_delta":       "today > 2x yesterday AND > 5 absolute",
@@ -1225,6 +1303,33 @@ report_security() {
     local sudo_fails
     sudo_fails=$($T /usr/bin/journalctl --since "24 hours ago" --facility=auth --priority=err --no-pager 2>/dev/null | gc "sudo.*true")
     [[ $sudo_fails -gt $SUDO_FAIL_THRESHOLD ]] && json_push warn security.sudo_fails security "$sudo_fails auth failures (24h)"
+
+    # Baseline-learn event (security audit t_0af7815f F1): a qualifying
+    # install re-learns the box from live state — a RECURRING amnesty,
+    # whatever listening/active at that moment is blessed into the
+    # baseline permanently. The --init arm drops the .learned-at marker;
+    # this FIRST audit run after the learn consumes it (one-shot) and
+    # reports the event as an info finding, so the blessing lands in
+    # latest.json / the digest instead of being report-invisible. Durable
+    # provenance for a deliberate acceptance stays the operator's:
+    # sudo box-audit --accept-* --reason (accept-reasons.txt).
+    if [[ -r "$LEARNED_AT_FILE" ]]; then
+        local learned_line learned_ts learned_tok learned_n
+        learned_line="$(/usr/bin/head -1 "$LEARNED_AT_FILE" 2>/dev/null)"
+        learned_ts="${learned_line%% *}"
+        learned_n=""
+        # shellcheck disable=SC2086  # word splitting is the point (key=value list)
+        for learned_tok in $learned_line; do
+            case "$learned_tok" in
+                ports=*)  learned_n="${learned_n}${learned_n:+, }${learned_tok#ports=} ports" ;;
+                timers=*) learned_n="${learned_n}${learned_n:+, }${learned_tok#timers=} timers" ;;
+                cron.d=*) learned_n="${learned_n}${learned_n:+, }${learned_tok#cron.d=} cron.d entries" ;;
+            esac
+        done
+        /usr/bin/rm -f "$LEARNED_AT_FILE" 2>/dev/null || :
+        json_push info security.baseline_learned security \
+            "baseline learned ${learned_ts:-unknown}: ${learned_n:-?} (re-learn from live state — entries now trusted; durable provenance: sudo box-audit --accept-* --reason)"
+    fi
 
     # Open ports - flag unexpected ones, and who's listening on them
     # 22(SSH) 53(DNS) 631(IPP) 5006(Actual) 5173(Vite) 8384(Syncthing HTTP)
@@ -1966,6 +2071,18 @@ main() {
     # of this one list.
     FINDINGS_FILE=$(/usr/bin/mktemp 2>/dev/null) || FINDINGS_FILE=""
 
+    # Run-scoped fallback recorder for the per-box config lookups (card
+    # t_1d83d094): note_default_used() appends here whenever a lookup falls
+    # back to built-in defaults, and the --json branch below reads it to set
+    # config_source. File-backed for the same reason FINDINGS_FILE is — the
+    # helpers run inside command substitutions, so an in-memory flag would
+    # be discarded per call. Left empty if mktemp fails — in which case the
+    # --json branch below FAILS CLOSED to config_source: defaults (security
+    # audit F4): a run that cannot record its fallbacks cannot prove its
+    # lookups hit the learned baseline, and reporting "learned" would send
+    # the daily health check / digest the wrong end of the enum.
+    CONFIG_DEFAULTS_FLAG=$(/usr/bin/mktemp 2>/dev/null) || CONFIG_DEFAULTS_FLAG=""
+
     check_deps
 
     # Call the report functions plainly: they no longer echo a text
@@ -2011,6 +2128,7 @@ EMOJI_LABEL = {
     "security.ssh_fails":              ("⚠️", "SSH"),
     "security.sudo_fails":             ("⚠️", "sudo"),
     "security.new_port":               ("🆕", "PORT"),
+    "security.baseline_learned":       ("🔁", "BASELINE-LEARN"),
     "security.outbound_remote_count":  ("🌐", "OUTBOUND"),
     "security.outbound_remote_count_v6": ("🌐", "OUTBOUND-V6"),
     "security.outbound_delta":         ("🌐", "OUTBOUND-DELTA"),
@@ -2097,10 +2215,29 @@ print(json.dumps({
     "security_pending": int('"${security:-0}"' or 0),
 }, sort_keys=True))
 ')
-        full_json=$(/usr/bin/printf '{"status":"%s","timestamp":"%s","host":"%s","counts":%s,"findings":[%s],"raw_output":%s}\n' \
+        # config_source (card t_1d83d094): did the per-box config lookups
+        # read the learned allowlists, or did any of them fall back to
+        # built-in defaults this run? Consumers distinguish "N new ports"
+        # (learned baseline — real signal) from "no baseline was ever
+        # learned" (the hardcoded fallback — the finding is about the
+        # check's input, not the box). FAIL CLOSED (security audit F4):
+        # if the flag file was never created (mktemp failed), the run
+        # cannot prove its lookups hit the learned baseline, so it
+        # reports the investigate-me end of the enum rather than the
+        # healthy one. The enum stays two-valued (tier 3 pins
+        # membership); the degradation is the field's value, not a third
+        # state.
+        local config_source
+        if [[ -z "$CONFIG_DEFAULTS_FLAG" || -s "$CONFIG_DEFAULTS_FLAG" ]]; then
+            config_source="defaults"
+        else
+            config_source="learned"
+        fi
+        full_json=$(/usr/bin/printf '{"status":"%s","timestamp":"%s","host":"%s","config_source":"%s","counts":%s,"findings":[%s],"raw_output":%s}\n' \
             "$status" \
             "$(/usr/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" \
             "$(/usr/bin/hostname)" \
+            "$config_source" \
             "$counts_json" \
             "$findings_array_json" \
             "$raw_output_json")

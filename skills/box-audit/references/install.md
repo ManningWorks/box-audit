@@ -16,30 +16,32 @@ sudo ./install.sh
 1. Sanity-checks `scripts/box-audit.sh` (`bash -n`, plus greps for
    `report_security` and `--json`) *before* anything lands on the box — a
    truncated download fails here rather than at 9am.
-2. Installs the script to `/usr/local/bin/box-audit` (0755) and runs the
-   first audit as root so the file-integrity baseline reads all crown-jewel
-   files.
+2. Installs the script to `/usr/local/bin/box-audit` (0755).
 3. Creates `/var/log/box-audit/` and writes the systemd service and timer
    units (same contents as the README's manual section, including the
    `StandardOutput=truncate:` rationale).
 4. `daemon-reload` + `enable --now box-audit.timer`.
-5. Verify gate: starts the service, checks `Result=success` /
+5. Verify gate: starts the service (this IS the first audit — it builds
+   the file-integrity baseline), checks `Result=success` /
    `ExecMainStatus=0`, parses `latest.json`, and confirms the timer is
    active with a real next-run time. Non-zero exit on any failure — a
    timer that fails silently every morning is the failure mode this whole
    procedure exists to prevent.
 
-## Fresh installs learn the box
+## Installs learn the box
 
-On a fresh, interactive install (TTY attached, not `--ci`, not
+On any interactive install or upgrade (TTY attached, not `--ci`, not
 `--no-init`), `install.sh` runs the script's own `--init` *before* the
 verify gate to snapshot the box's actual ports, timers, and `/etc/cron.d`
 entries into `/var/lib/box-audit/` — the baseline is real from minute one
 instead of the generic seeded defaults. The install summary reports what
-was learned. Pass `--no-init` to keep the seeded defaults. Upgrades never
-re-learn (hand-tuned allowlists survive), and `--ci` / container installs
-keep the default behavior. If the install was non-interactive (the common
-agent path) and the first report shows `security.new_port` findings for
+was learned, including the old-vs-new port delta (an upgrade's re-learn is
+an amnesty: what's live at that moment is what's trusted after it, so the
+delta is the line that shows a hand-edited value losing trust). Pass
+`--no-init` to keep the seeded defaults (hand-tuned allowlists then
+survive upgrades untouched), and `--ci` / container installs keep the
+default behavior. If the install was non-interactive (the common agent
+path) and the first report shows `security.new_port` findings for
 services you deliberately run, run `sudo box-audit --init` (or
 `sudo box-audit --accept-port N` for one port) — the finding names the
 exact command.

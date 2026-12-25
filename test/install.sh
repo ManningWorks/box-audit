@@ -40,7 +40,7 @@ privileged_exec /bin/bash -c 'cd /work && bash install.sh --ci' > "$CI_OUT" 2>&1
 
 # --- --ci "does not learn" negative (spec Testing Decisions) -----------------
 # A fresh --ci install runs with CI_MODE=1, so the learn gate
-# (IS_FRESH_INSTALL && !CI_MODE && !NO_INIT && (-t 0 || LEARN_FORCE))
+# (!CI_MODE && !NO_INIT && (-t 0 || LEARN_FORCE))
 # cannot fire: no TTY (docker exec) AND CI_MODE short-circuits before the
 # TTY/force check. This is the negative variant proving the CI branch holds —
 # the install must NOT emit the learn summary and must keep the seeded

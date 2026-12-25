@@ -11,13 +11,16 @@
 #   1. install.sh --ci exits 0 inside the container.
 #   2. box-audit --json exits 0.
 #   3. The emitted JSON parses with python3 -m json.tool and contains
-#      the four core top-level keys (status, timestamp, host, findings).
-#      The two auxiliary keys (counts, raw_output) are part of the
-#      contract — see `--help` and the README's --json sample — but
-#      are not re-pinned here: 'counts' is asserted by tier 2's
-#      assert-json.py on the same installed binary, and 'raw_output'
-#      is a verbatim copy of the text report rather than a contract
-#      field. Tier 3 keeps its narrow JSON-shape contract.
+#      the five core top-level keys (status, timestamp, host,
+#      config_source, findings). The two auxiliary keys (counts,
+#      raw_output) are part of the contract — see `--help` and the
+#      README's --json sample — but are not re-pinned here: 'counts' is
+#      asserted by tier 2's assert-json.py on the same installed binary,
+#      and 'raw_output' is a verbatim copy of the text report rather
+#      than a contract field. config_source is a contract field (card
+#      t_1d83d094): presence + learned|defaults membership here, with
+#      the per-surface value pinned by tier 2 (learned) and the smoke
+#      suite (defaults). Tier 3 keeps its narrow JSON-shape contract.
 #   4. /usr/local/bin/box-audit --version reports a string containing
 #      +replay (the version-suffix invariant shipped in 0.6.0).
 #
@@ -90,19 +93,28 @@ LIB_CLEANUP_PATHS+=("$BA_JSON" "$BA_ERR" "$SCHEMA_PROBE" "$PROBE_SCRIPT")
 # 0 on success; 1 on missing keys; 2 on bad shape; non-zero on parse
 # failure (caught by the caller).
 #
-# Asserts the four *core* top-level keys (status, timestamp, host,
-# findings) — see the file header for why counts / raw_output are not
-# re-pinned here. `counts` integer assertions live in tier 2's
-# assert-json.py; tier 3's contract is JSON shape + version suffix.
+# Asserts the five *core* top-level keys (status, timestamp, host,
+# config_source, findings) — see the file header for why counts /
+# raw_output are not re-pinned here. `counts` integer assertions live
+# in tier 2's assert-json.py; tier 3's contract is JSON shape + version
+# suffix. config_source (card t_1d83d094) is a contract field: consumers
+# must be able to branch on learned|defaults, so its presence AND enum
+# membership are pinned here; which end of the enum a given box lands
+# on is tier 2's (learned, seeded container) and the smoke suite's
+# (defaults, bare runner) job.
 cat > "$PROBE_SCRIPT" <<'PY'
 import json, sys
 path = sys.argv[1]
 with open(path) as f:
     doc = json.load(f)
-missing = [k for k in ("status", "timestamp", "host", "findings") if k not in doc]
+missing = [k for k in ("status", "timestamp", "host", "config_source", "findings") if k not in doc]
 if missing:
     sys.stderr.write("missing top-level keys: " + ",".join(missing) + "\n")
     sys.exit(1)
+cs = doc.get("config_source")
+if cs not in ("learned", "defaults"):
+    sys.stderr.write("'config_source' is not learned|defaults: %r\n" % (cs,))
+    sys.exit(2)
 findings = doc.get("findings")
 if not isinstance(findings, list):
     sys.stderr.write("'findings' is not a list\n")
@@ -144,13 +156,13 @@ fi
 if ! python3 -m json.tool < "$BA_JSON" > "$SCHEMA_PROBE" 2>>"$BA_ERR"; then
     phase_fail "audit" "$AUDIT_START" "box-audit --json output is not valid JSON"
 fi
-# Tier-3 contract 2: four core top-level keys present. counts and
+# Tier-3 contract 2: five core top-level keys present. counts and
 # raw_output are intentionally not asserted at tier 3 (see file
 # header); probe the *original* raw emission, not the pretty-printed
 # copy, so the assertion fails the same way for both the production
 # and a future variant.
 if ! python3 "$PROBE_SCRIPT" "$BA_JSON" 2>>"$BA_ERR"; then
-    phase_fail "audit" "$AUDIT_START" "JSON contract assertion failed (status/timestamp/host/findings)"
+    phase_fail "audit" "$AUDIT_START" "JSON contract assertion failed (status/timestamp/host/config_source/findings)"
 fi
 # Tier-3 contract 3: --version carries +replay on the installed binary.
 VERSION_OUT="$(privileged_exec /usr/local/bin/box-audit --version 2>/dev/null || true)"

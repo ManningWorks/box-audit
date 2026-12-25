@@ -135,6 +135,18 @@ def main() -> int:
     if counts_failures:
         return 1
 
+    # --- config_source (card t_1d83d094: upgrades never learn) --------------
+    # The seeded install writes the five per-box config files before any
+    # audit runs, so the lookups must read a LEARNED baseline — pin the
+    # learned end of the enum on the real install surface. (The defaults
+    # end is pinned by the smoke suite's bare-runner case: no
+    # /var/lib/box-audit at all -> every lookup falls back.)
+    if doc.get("config_source") != "learned":
+        print(f"FAIL: --json config_source is not 'learned' (got: "
+              f"{doc.get('config_source')!r})", file=sys.stderr)
+        return 1
+    print("PASS: config_source=learned")
+
     # Index findings by check_id for O(1) lookup; the script never
     # emits more than one finding per check_id today, but if that
     # ever changes the assertions will surface it (the dedup-by-id
