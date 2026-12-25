@@ -122,6 +122,112 @@ else
 fi
 rm -rf "$CS_FLAG_DIR"
 
+# --- config_source fail-closed (security audit t_0af7815f F4) ---------------
+# The run-scoped defaults flag is mktemp'd in main(). If that mktemp
+# fails, the run cannot record ANY fallback — so it must not claim the
+# lookups all hit the learned baseline. The report fails CLOSED to
+# config_source: defaults (the investigate-me end of the two-valued
+# enum; the enum itself stays two-valued — tier 3 pins membership).
+# The control pair runs against a scratch config dir (the
+# BOXAUDIT_CONFIG_DIR testability override, same pattern as
+# BOXAUDIT_LOCK_DIR) so the run WOULD be learned if the flag survived;
+# TMPDIR pointed at a non-writable dir makes the mktemps in the run
+# fail (FINDINGS_FILE too — the degraded no-findings run is still a
+# valid run, and the config_source verdict must be right on it).
+F4_CFG="$(mktemp -d /tmp/smoke-f4cfg.XXXXXX)"
+printf '22\n53\n80\n443\n631\n' > "$F4_CFG/ports-allowlist.txt"
+printf 'anacron.timer\n'        > "$F4_CFG/timers-baseline.txt"
+printf '25\n'                   > "$F4_CFG/outbound-threshold.conf"
+printf 'anacron\n'              > "$F4_CFG/cron-d-allowlist.txt"
+printf '30\n'                   > "$F4_CFG/suid-threshold.conf"
+F4_NOWRITE="$(mktemp -d /tmp/smoke-f4now.XXXXXX)"
+chmod 555 "$F4_NOWRITE"
+F4_JSON_CTRL="$(mktemp)"
+F4_JSON_FAIL="$(mktemp)"
+BOXAUDIT_CONFIG_DIR="$F4_CFG" bash "$SCRIPT" --json > "$F4_JSON_CTRL" 2>/dev/null
+BOXAUDIT_CONFIG_DIR="$F4_CFG" TMPDIR="$F4_NOWRITE" bash "$SCRIPT" --json > "$F4_JSON_FAIL" 2>/dev/null
+chmod 755 "$F4_NOWRITE"   # restore before the scratch is removed
+F4_CTRL_VAL="$(F4_JSON_CTRL="$F4_JSON_CTRL" python3 -c 'import json,os; print(json.load(open(os.environ["F4_JSON_CTRL"])).get("config_source","<missing>"))' 2>/dev/null)"
+F4_FAIL_VAL="$(F4_JSON_FAIL="$F4_JSON_FAIL" python3 -c 'import json,os; print(json.load(open(os.environ["F4_JSON_FAIL"])).get("config_source","<missing>"))' 2>/dev/null)"
+if [[ "$F4_CTRL_VAL" == "learned" ]]; then
+    ok "valid config + writable TMPDIR -> config_source learned (F4 control)"
+else
+    fail "F4 control: config_source should be learned with a valid config dir (got: $F4_CTRL_VAL)"
+fi
+if [[ "$F4_FAIL_VAL" == "defaults" ]]; then
+    ok "mktemp failure -> config_source fails closed to defaults (F4)"
+else
+    fail "F4 fail-closed: mktemp failure must report defaults (got: $F4_FAIL_VAL)"
+fi
+rm -rf "$F4_CFG" "$F4_NOWRITE" "$F4_JSON_CTRL" "$F4_JSON_FAIL"
+
+# --- baseline-learn reportability (security audit t_0af7815f F1) -----------
+# --init is a recurring amnesty: whatever is listening/active at learn
+# time is blessed into the baseline permanently. The FIRST audit after a
+# learn must report the event (info finding security.baseline_learned)
+# and consume the marker — one-shot, not a persisting finding. The
+# consumer is exercised here on a scratch config dir (the
+# BOXAUDIT_CONFIG_DIR override) so the marker is planted and consumed in
+# a dir the suite owns; the install-path halves (the learn step drops
+# the marker, the first audit after the learn consumes it) are pinned by
+# tier 2's install-learn.sh.
+# Schema registration first: the --json gate below rejects any emitted
+# check_id not in the map (same registration teeth as F2's fail2ban_jail).
+if printf '%s' "$SCHEMA" | grep -q '"security.baseline_learned"'; then
+    ok "--print-schema registers security.baseline_learned"
+else
+    fail "--print-schema missing security.baseline_learned"
+fi
+F1_CFG="$(mktemp -d /tmp/smoke-f1cfg.XXXXXX)"
+# Valid config so the run is learned-state; the marker is the ONLY input
+# the consumer branch reads.
+printf '22\n53\n80\n443\n631\n' > "$F1_CFG/ports-allowlist.txt"
+printf 'anacron.timer\n'        > "$F1_CFG/timers-baseline.txt"
+printf '25\n'                   > "$F1_CFG/outbound-threshold.conf"
+printf 'anacron\n'              > "$F1_CFG/cron-d-allowlist.txt"
+printf '30\n'                   > "$F1_CFG/suid-threshold.conf"
+printf '2026-12-25T00:00:00Z ports=3 timers=2 cron.d=1\n' > "$F1_CFG/.learned-at"
+F1_JSON="$(mktemp)"
+BOXAUDIT_CONFIG_DIR="$F1_CFG" bash "$SCRIPT" --json > "$F1_JSON" 2>/dev/null
+F1_OUT="$(F1_JSON="$F1_JSON" python3 - <<'PY' || true
+import json, os
+d = json.load(open(os.environ["F1_JSON"]))
+hits = [f for f in d.get("findings", []) if f.get("check_id") == "security.baseline_learned"]
+if len(hits) != 1:
+    print("FAIL_COUNT " + repr(len(hits)))
+elif hits[0].get("severity") != "info":
+    print("FAIL_SEV " + repr(hits[0].get("severity")))
+else:
+    msg = hits[0].get("message", "")
+    want = "baseline learned 2026-12-25T00:00:00Z: 3 ports, 2 timers, 1 cron.d entries"
+    if want not in msg:
+        print("FAIL_MSG " + repr(msg))
+    else:
+        print("OK " + msg)
+PY
+)"
+if [[ "$F1_OUT" == OK* ]]; then
+    ok "marker present -> first audit emits security.baseline_learned info (${F1_OUT#OK })"
+else
+    fail "F1 consumer: $F1_OUT"
+fi
+# One-shot: the marker must be consumed by that run — it is gone after,
+# and a second run over the same (now marker-less) config emits nothing.
+if [[ -e "$F1_CFG/.learned-at" ]]; then
+    fail "F1 consumer: marker survived the consuming run (must be consumed one-shot)"
+else
+    ok "F1 consumer: marker consumed by the first run"
+fi
+F1_JSON2="$(mktemp)"
+BOXAUDIT_CONFIG_DIR="$F1_CFG" bash "$SCRIPT" --json > "$F1_JSON2" 2>/dev/null
+F1_AGAIN="$(python3 -c 'import json,sys; print("yes" if any(f.get("check_id")=="security.baseline_learned" for f in json.load(open(sys.argv[1])).get("findings",[])) else "no")' "$F1_JSON2" 2>/dev/null)"
+if [[ "$F1_AGAIN" == "no" ]]; then
+    ok "F1 consumer: second run after the learn emits no finding (one-shot)"
+else
+    fail "F1 consumer: finding re-fired on a marker-less run (must be one-shot)"
+fi
+rm -rf "$F1_CFG" "$F1_JSON" "$F1_JSON2"
+
 # --- help / version --------------------------------------------------------
 if check "--help exits 0" '^0$' bash "$SCRIPT" --help; then
     if [[ "$OUT" == *"Usage:"* ]]; then ok "--help prints usage"; else fail "--help output missing 'Usage:'"; fi

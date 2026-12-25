@@ -143,6 +143,73 @@ if ! privileged_exec grep -qxF probe-learn-test /var/lib/box-audit/cron-d-allowl
 fi
 echo "test/install-learn.sh: learned config matches the seeded box state (17777 / probe-timer / probe-learn-test)"
 
+# F1: the learn event must be REPORTABLE. The install's verify gate ran
+# the FIRST audit after the learn; that run's latest.json must carry the
+# security.baseline_learned info finding (the digest-visible record of
+# the blessing), with the learned counts in the message.
+F1_LATEST="$(mktemp)"; LIB_CLEANUP_PATHS+=("$F1_LATEST")
+if ! privileged_exec /usr/bin/cat /var/log/box-audit/latest.json > "$F1_LATEST" 2>/dev/null; then
+    echo "test/install-learn.sh: FAIL — cannot read /var/log/box-audit/latest.json after fresh install" >&2
+    exit 1
+fi
+F1_OUT="$(F1_LATEST="$F1_LATEST" python3 - <<'PY' || true
+import json, os
+d = json.load(open(os.environ["F1_LATEST"]))
+hits = [f for f in d.get("findings", []) if f.get("check_id") == "security.baseline_learned"]
+if len(hits) != 1:
+    print("FAIL_COUNT " + repr(len(hits)))
+elif hits[0].get("severity") != "info":
+    print("FAIL_SEV " + repr(hits[0].get("severity")))
+else:
+    msg = hits[0].get("message", "")
+    if "baseline learned" not in msg or "ports" not in msg or "timers" not in msg or "cron.d" not in msg:
+        print("FAIL_MSG " + repr(msg))
+    else:
+        print("OK " + msg)
+PY
+)"
+if [[ "$F1_OUT" == OK* ]]; then
+    echo "test/install-learn.sh: first audit after the learn reported the event (${F1_OUT#OK })"
+else
+    echo "test/install-learn.sh: FAIL — learn-event assertion: $F1_OUT" >&2
+    cat "$F1_LATEST" >&2
+    exit 1
+fi
+# One-shot: the marker the consuming run dropped must be gone, and a
+# SECOND audit must not re-fire the finding (a persisting finding would
+# make every later report claim a fresh learn).
+if privileged_exec test -e /var/lib/box-audit/.learned-at; then
+    echo "test/install-learn.sh: FAIL — .learned-at marker survived the first audit after the learn (must be consumed)" >&2
+    exit 1
+fi
+F1_SECOND="$(mktemp)"; LIB_CLEANUP_PATHS+=("$F1_SECOND")
+if ! privileged_exec /usr/local/bin/box-audit --json > "$F1_SECOND" 2>/dev/null; then
+    echo "test/install-learn.sh: FAIL — box-audit --json (post-learn second run) exited non-zero" >&2
+    exit 1
+fi
+if python3 -c 'import json,sys; sys.exit(0 if any(f.get("check_id")=="security.baseline_learned" for f in json.load(open(sys.argv[1])).get("findings",[])) else 1)' "$F1_SECOND"; then
+    echo "test/install-learn.sh: FAIL — second audit re-fired security.baseline_learned (must be one-shot)" >&2
+    cat "$F1_SECOND" >&2
+    exit 1
+fi
+echo "test/install-learn.sh: learn event is one-shot (marker consumed, second run silent)"
+# F1: the learn summary must show the old-vs-new DELTA — on a fresh
+# install the seeded generic set is "old" and the learned set "new", so
+# the seeded-but-not-listening ports leave as "removed" and the seeded
+# box port arrives as "added". The full list alone is the squint-at-17-
+# ports failure mode the audit names.
+if ! grep -E "ports delta: added:" "$FRESH_OUT" | grep -q 17777; then
+    echo "test/install-learn.sh: FAIL — learn summary has no ports 'added:' delta line carrying 17777" >&2
+    grep -E "delta:" "$FRESH_OUT" >&2 || echo "(no delta lines at all)" >&2
+    exit 1
+fi
+if ! grep -E "ports delta: removed:" "$FRESH_OUT" | grep -q 631; then
+    echo "test/install-learn.sh: FAIL — learn summary has no ports 'removed:' delta line (seeded 631 not listening)" >&2
+    grep -E "delta:" "$FRESH_OUT" >&2 || echo "(no delta lines at all)" >&2
+    exit 1
+fi
+echo "test/install-learn.sh: learn summary reports the old-vs-new delta (added: 17777 / removed: seeded set)"
+
 # --- 2. unseeded open port -> new_port finding WITH the remedy --------------
 # 17777 was learned (in the baseline), so a finding can't come from it. Open a
 # NEW port the baseline never saw; it must fire security.new_port and name its
@@ -210,6 +277,26 @@ if privileged_exec grep -qxF 17777 /var/lib/box-audit/ports-allowlist.txt; then
 fi
 echo "test/install-learn.sh: --no-init skipped learning (seeded generic ports kept, no learn step)"
 
+# F1 negative (the teeth): --no-init does NOT learn, so no marker is
+# dropped and the verify-gate run's latest.json must NOT carry the
+# learn-event finding — a finding without a learn would be a false
+# amnesty claim.
+if privileged_exec test -e /var/lib/box-audit/.learned-at; then
+    echo "test/install-learn.sh: FAIL — --no-init install left a .learned-at marker (no learn happened)" >&2
+    exit 1
+fi
+F1_NOINIT_LATEST="$(mktemp)"; LIB_CLEANUP_PATHS+=("$F1_NOINIT_LATEST")
+if ! privileged_exec /usr/bin/cat /var/log/box-audit/latest.json > "$F1_NOINIT_LATEST" 2>/dev/null; then
+    echo "test/install-learn.sh: FAIL — cannot read latest.json after --no-init install" >&2
+    exit 1
+fi
+if python3 -c 'import json,sys; sys.exit(0 if any(f.get("check_id")=="security.baseline_learned" for f in json.load(open(sys.argv[1])).get("findings",[])) else 1)' "$F1_NOINIT_LATEST"; then
+    echo "test/install-learn.sh: FAIL — --no-init verify-gate run emitted security.baseline_learned (no learn happened)" >&2
+    cat "$F1_NOINIT_LATEST" >&2
+    exit 1
+fi
+echo "test/install-learn.sh: --no-init left no learn-event finding (negative teeth)"
+
 # --- 4. upgrade LEARNS: non-fresh install with no baseline files -------------
 # (card t_1d83d094) The IS_FRESH_INSTALL gate is gone from the learn step —
 # an upgrade is exactly when a box's baseline should be re-checked, and
@@ -258,6 +345,14 @@ if ! privileged_exec grep -qxF 17777 /var/lib/box-audit/ports-allowlist.txt; the
     exit 1
 fi
 echo "test/install-learn.sh: upgrade re-learned the baseline (hand-edit 4242 replaced by live state)"
+# F1: the re-learn delta must show the hand-edit LEAVING the baseline —
+# "removed: 4242" is the visible line for a value losing trust.
+if ! grep -E "ports delta: removed:" "$UPG_LEARN_OUT" | grep -q 4242; then
+    echo "test/install-learn.sh: FAIL — re-learn summary has no ports 'removed:' delta line carrying 4242" >&2
+    grep -E "delta:" "$UPG_LEARN_OUT" >&2 || echo "(no delta lines at all)" >&2
+    exit 1
+fi
+echo "test/install-learn.sh: re-learn summary reports the hand-edit leaving the baseline (removed: 4242)"
 
 # 4c. Negatives on the upgrade path: --ci and --no-init upgrades still do
 #     NOT learn (the CI / NO_INIT gates survive the IS_FRESH_INSTALL
@@ -355,5 +450,68 @@ if ! privileged_exec /bin/bash -c 'grep -qx 22 /var/lib/box-audit/ports-allowlis
     exit 1
 fi
 echo "test/install-learn.sh: --ci --learn kept the seeded generic defaults (CI takes precedence over --learn)"
+
+# --- 7. F2/F3 (security audit t_0af7815f): the manage path under a
+#        permissive umask ----------------------------------------------------------------
+# The manage path creates /var/lib/box-audit itself, so a root running
+# `box-audit --init` with a permissive umask (0002) must still land the
+# documented artifact model. Three discriminating asserts:
+#   F3 (dir): a bare `mkdir -p` would land 0775 under umask 0002 — a
+#       group/world-writable dir is the enabler for non-root pre-plant /
+#       symlink redirect on the init writes. Must be 755.
+#   F3 (files): the fresh files must land 0644, not the umask-derived
+#       0664 (the temp+rename's tmp file is created under the same
+#       umask — rename replaces the inode, so the tmp's mode becomes the
+#       file's mode unless it is pinned).
+#   F2 (atomicity): --init must REPLACE the file (temp+rename) — the
+#       file's inode changes — not truncate it in place. A reader racing
+#       the daily timer then sees the old file or the new one, never a
+#       torn one. An in-place truncate keeps the inode, so the inode
+#       compare is the deterministic teeth (the race window itself is
+#       too small to pin deterministically).
+#   (debris): no *.tmp* files left behind.
+# State from section 6: a fresh --ci install (seeded box).
+# 7a. dir + file CREATION under a permissive umask (wiped dir): F3's
+#     discriminating site — who creates /var/lib/box-audit decides its
+#     mode.
+privileged_exec /bin/bash -c 'umask 0002 && rm -rf /var/lib/box-audit && /usr/local/bin/box-audit --init >/dev/null 2>&1' \
+    || { echo "test/install-learn.sh: FAIL — --init under umask 0002 (wiped dir) exited non-zero" >&2; exit 1; }
+DIR_MODE="$(privileged_exec /usr/bin/stat -c %a /var/lib/box-audit)"
+if [[ "$DIR_MODE" != "755" ]]; then
+    echo "test/install-learn.sh: FAIL — F3: CONFIG_DIR mode is $DIR_MODE after umask-0002 --init (must be 755)" >&2
+    exit 1
+fi
+for f in ports-allowlist.txt timers-baseline.txt outbound-threshold.conf cron-d-allowlist.txt suid-threshold.conf; do
+    F_MODE="$(privileged_exec /usr/bin/stat -c %a /var/lib/box-audit/$f)"
+    if [[ "$F_MODE" != "644" ]]; then
+        echo "test/install-learn.sh: FAIL — F3: $f mode is $F_MODE after umask-0002 --init (must be 644)" >&2
+        exit 1
+    fi
+done
+if ! privileged_exec grep -qxF 17777 /var/lib/box-audit/ports-allowlist.txt; then
+    echo "test/install-learn.sh: FAIL — umask-0002 --init (wiped dir) did not re-learn the live port 17777" >&2
+    privileged_exec cat /var/lib/box-audit/ports-allowlist.txt >&2 || true
+    exit 1
+fi
+echo "test/install-learn.sh: umask-0002 --init over a wiped dir lands dir 755 / files 644 (F3)"
+# 7b. ATOMIC rewrite over an existing file: the inode must change
+#     (temp+rename), no temp debris may remain.
+privileged_exec /bin/bash -c 'umask 0002 && echo OLDSENTINEL > /var/lib/box-audit/ports-allowlist.txt'
+PORTS_INODE_BEFORE="$(privileged_exec /usr/bin/stat -c %i /var/lib/box-audit/ports-allowlist.txt)"
+privileged_exec /bin/bash -c 'umask 0002 && /usr/local/bin/box-audit --init >/dev/null 2>&1' \
+    || { echo "test/install-learn.sh: FAIL — --init under umask 0002 (existing dir) exited non-zero" >&2; exit 1; }
+if ! privileged_exec /bin/bash -c 'ls /var/lib/box-audit/*.tmp* /var/lib/box-audit/.tmp* >/dev/null 2>&1'; then
+    echo "test/install-learn.sh: no temp-file debris after --init"
+else
+    echo "test/install-learn.sh: FAIL — F2: temp-file debris left in /var/lib/box-audit:" >&2
+    privileged_exec /bin/bash -c 'ls -la /var/lib/box-audit' >&2
+    exit 1
+fi
+PORTS_INODE_AFTER="$(privileged_exec /usr/bin/stat -c %i /var/lib/box-audit/ports-allowlist.txt)"
+if [[ "$PORTS_INODE_BEFORE" == "$PORTS_INODE_AFTER" ]]; then
+    echo "test/install-learn.sh: FAIL — F2: --init rewrote ports-allowlist.txt in place (inode $PORTS_INODE_BEFORE unchanged; the rewrite must be an atomic temp+rename)" >&2
+    exit 1
+fi
+echo "test/install-learn.sh: umask-0002 --init replaced the file atomically (inode $PORTS_INODE_BEFORE -> $PORTS_INODE_AFTER, no debris) (F2)"
 
 echo "test/install-learn.sh: install-time learning PASSED"

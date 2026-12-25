@@ -70,7 +70,9 @@ back to the built-in defaults (`defaults`) — the machine-readable way to
 distinguish a real `security.new_port` signal from a box whose baseline
 was never learned (remedy: `sudo box-audit --init`). It is reported on
 every run: a persisting `defaults` is evidence about the check's input,
-not noise.
+not noise. If the run's own recorder is unavailable (its `mktemp`
+failed), the field fails closed to `defaults`: a run that cannot record
+its fallbacks cannot prove its lookups hit the learned baseline.
 
 Each finding carries a stable `check_id` (see `box-audit --print-schema`
 for the full table), so downstream tools can branch without parsing the
@@ -100,18 +102,21 @@ real next-run time) — non-zero exit on any failure. Re-runs only touch
 files that changed, and a customized timer schedule is preserved with a
 warning, never clobbered.
 
-**Fresh installs learn your box.** On a fresh, interactive install (a TTY
+**Installs learn your box.** On any interactive install or upgrade (a TTY
 is attached, and you're not in CI), `install.sh` snapshots the box's actual
 state — the listening ports, active timers, and `/etc/cron.d` entries —
 before the verify gate, so the baseline is real from minute one instead of
 the generic seeded defaults. This is the same operation `box-audit --init`
-performs; the installer runs it and reports what it learned. Pass
-`--no-init` to opt out and keep the seeded generic defaults. Upgrades never
-re-learn (your hand-tuned allowlists survive untouched), and CI/container
-installs keep the default behavior exactly. If you installed with `--no-init`
-or on a non-interactive path and see `security.new_port` findings for
-services you deliberately run, run `sudo box-audit --init` (or accept a
-single port with `sudo box-audit --accept-port N`).
+performs; the installer runs it and reports what it learned — including the
+old-vs-new port delta, so an upgrade's re-learn shows which values the
+baseline gained and dropped (a re-learn is an amnesty: what's live at that
+moment is what's trusted after it). Pass `--no-init` to opt out and keep
+the seeded generic defaults (your hand-tuned allowlists then survive
+upgrades untouched), and CI/container installs keep the default behavior
+exactly. If you installed with `--no-init` or on a non-interactive path and
+see `security.new_port` findings for services you deliberately run, run
+`sudo box-audit --init` (or accept a single port with
+`sudo box-audit --accept-port N`).
 
 Dependencies: `sudo apt install -y needrestart fail2ban python3`
 (docker only if you run containers and want the health check). Install
